@@ -368,12 +368,12 @@ def _apply_chart_theme(
     dark_mode: bool = False,
     font_px: int = 16,
 ) -> alt.TopLevelMixin:
-    """套用黑白主題配色與字體大小到 Altair 圖表。"""
+    """套用深色/白天主題配色與字體大小到 Altair 圖表。"""
     bg_color = "#111827" if dark_mode else "#ffffff"
     fg_color = "#f1f5f9" if dark_mode else "#0f172a"
     grid_color = "rgba(148, 163, 184, 0.20)" if dark_mode else "rgba(148, 163, 184, 0.25)"
     axis_font = max(10, min(14, int(font_px * 0.72)))
-    title_font = max(12, min(17, int(font_px * 0.88)))
+    title_font = max(12, min(16, int(font_px * 0.85)))
 
     return (
         chart.configure(background=bg_color, autosize=alt.AutoSizeParams(type="fit-x", contains="padding"))
@@ -405,10 +405,10 @@ def build_single_stock_chart(
     chart_type: str = "line",
     dark_mode: bool = False,
     font_px: int = 16,
-    chart_height: int = 210,
+    chart_height: int = 165,
     is_intraday: bool = False,
 ) -> alt.VConcatChart:
-    """繪製單檔台股互動走勢圖（支援當日即時分鐘線與歷史日線，完全自適應容器寬度）。"""
+    """繪製單檔台股互動走勢圖（支援當日即時分鐘線與歷史日線，適合手機螢幕寬度）。"""
     df = hist_df.copy()
     df["MA5"] = df["Close"].rolling(5).mean().round(2)
     df["MA20"] = df["Close"].rolling(20).mean().round(2)
@@ -535,7 +535,7 @@ def build_single_stock_chart(
     else:
         title_str = f"{display_title} 走勢（橘MA5｜藍MA20｜紫均價）"
 
-    price_chart = alt.layer(*layers).properties(title=title_str, width="container", height=chart_height)
+    price_chart = alt.layer(*layers).properties(title=title_str, width=340, height=chart_height)
 
     vol_chart = (
         alt.Chart(df)
@@ -553,7 +553,7 @@ def build_single_stock_chart(
                 alt.Tooltip("Lots:Q", title="成交量(張)", format=",.0f"),
             ],
         )
-        .properties(width="container", height=52)
+        .properties(width=340, height=48)
     )
 
     combined = alt.vconcat(price_chart, vol_chart, spacing=4).resolve_scale(x="shared")
@@ -564,7 +564,7 @@ def build_multi_stock_compare_chart(
     histories: dict[str, tuple[str, pd.DataFrame]],
     dark_mode: bool = False,
     font_px: int = 16,
-    chart_height: int = 210,
+    chart_height: int = 165,
     is_intraday: bool = False,
 ) -> alt.Chart:
     """多檔股票同期間或當日即時累積報酬率 (%) 比較圖。"""
@@ -621,7 +621,7 @@ def build_multi_stock_compare_chart(
 
     chart = (
         alt.layer(zero_line, lines)
-        .properties(title=title_str, width="container", height=chart_height)
+        .properties(title=title_str, width=340, height=chart_height)
         .interactive()
     )
     return _apply_chart_theme(chart, dark_mode=dark_mode, font_px=font_px)
