@@ -1,9 +1,10 @@
-"""台股即時/收盤報價、中文股名查詢與歷史走勢圖表模組。"""
+"""台股即時/收盤報價、中文股名與代號雙向查詢與歷史走勢圖表模組。"""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+import re
 from typing import Any
 
 import altair as alt
@@ -38,6 +39,49 @@ _YF_HEADERS = {
 
 _TZ_TW = timezone(timedelta(hours=8))
 
+# 常見台股與 ETF 簡稱快速對照（加速常用關鍵字命中）
+_COMMON_NAME_TO_CODE: dict[str, str] = {
+    "元大台灣50": "0050",
+    "台灣50": "0050",
+    "元大高股息": "0056",
+    "國泰永續高股息": "00878",
+    "群益台灣精選高息": "00919",
+    "復華台灣科技優息": "00929",
+    "富邦台50": "006208",
+    "元大台灣高息低波": "00713",
+    "統一台灣高息動能": "00939",
+    "元大台灣價值高息": "00940",
+    "台積電": "2330",
+    "鴻海": "2317",
+    "聯發科": "2454",
+    "廣達": "2382",
+    "台達電": "2308",
+    "富邦金": "2881",
+    "國泰金": "2882",
+    "中信金": "2891",
+    "玉山金": "2884",
+    "兆豐金": "2886",
+    "第一金": "2892",
+    "合庫金": "5880",
+    "中華電": "2412",
+    "長榮": "2603",
+    "陽明": "2609",
+    "萬海": "2615",
+    "華航": "2610",
+    "長榮航": "2618",
+    "緯創": "3231",
+    "技嘉": "2376",
+    "華碩": "2357",
+    "聯電": "2303",
+    "日月光": "3711",
+    "環球晶": "6488",
+    "中鋼": "2002",
+    "統一": "1216",
+    "台塑": "1301",
+    "南亞": "1303",
+    "台化": "1326",
+}
+
 
 def normalize_tw_code(raw_code: str) -> str:
     """正規化台股代號（去除空白與 .TW/.TWO 後綴並轉大寫）。"""
@@ -47,6 +91,64 @@ def normalize_tw_code(raw_code: str) -> str:
     elif code.endswith(".TW"):
         code = code[:-3]
     return code
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_twse_directory() -> list[tuple[str, str]]:
+    """從證交所公開名單載入全體上市/上櫃「(代號, 公司名稱)」對照表（快取 24 小時）。"""
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    urls = (
+        "https://isin.twse.com.tw/isin/C_public.jsp?strMode=2",  # 上市
+        "https://isin.twse.com.tw/isin/C_public.jsp?strMode=4",  # 上櫃
+    )
+    pattern = re.compile(r"<td[^>]*>([0-9A-Z]{4,6})\u3000([^<]+)</td>")
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=_TWSE_HEADERS, timeout=8)
+            if resp.status_code != 200:
+                continue
+            html_text = resp.content.decode("cp950", errors="ignore")
+            for code, name in pattern.findall(html_text):
+                c = code.strip().upper()
+                n = name.strip()
+                if c and n and c not in seen:
+                    seen.add(c)
+                    entries.append((c, n))
+        except Exception:
+            continue
+    return entries
+
+
+def resolve_tw_stock_input(raw_query: str) -> str:
+    """支援輸入「代號（如 2330）」或「公司名稱（如 台積電、台灣50）」自動轉為正規台股代號。"""
+    q = str(raw_query or "").strip()
+    if not q:
+        return ""
+
+    # 1. 若輸入包含「代號 名稱」（例如 "2330 台積電"），優先擷取代號
+    first_token = normalize_tw_code(q.split()[0])
+    if re.fullmatch(r"[0-9]{4,6}[A-Z]?", first_token):
+        return first_token
+
+    # 2. 比對內建常用簡稱
+    q_upper = q.upper()
+    if q_upper in _COMMON_NAME_TO_CODE:
+        return _COMMON_NAME_TO_CODE[q_upper]
+    for k, v in _COMMON_NAME_TO_CODE.items():
+        if q_upper in k.upper() or k.upper() in q_upper:
+            return v
+
+    # 3. 查詢證交所全市場上市/上櫃公司名稱總表（先找完全相符，再找部分包含）
+    directory = _load_twse_directory()
+    for code, name in directory:
+        if name.upper() == q_upper:
+            return code
+    for code, name in directory:
+        if q_upper in name.upper():
+            return code
+
+    return normalize_tw_code(q)
 
 
 def _safe_float(val: Any) -> float | None:
@@ -156,7 +258,7 @@ def _resolve_single_quote(code: str, mis_info: dict[str, Any] | None) -> dict[st
             "change_pct": 0.0,
             "ticker": ticker_used,
             "source": source,
-            "error": f"查無台股代號 {code} 的報價資料",
+            "error": f"查無台股 {code} 的報價資料",
         }
 
     prev = prev_close if prev_close and prev_close > 0 else price
@@ -178,7 +280,7 @@ def _resolve_single_quote(code: str, mis_info: dict[str, Any] | None) -> dict[st
 
 
 def _fetch_yf_chart_json(symbol: str, range_str: str = "5d", interval: str = "1d") -> dict[str, Any] | None:
-    """直接讀取 Yahoo Finance v8 Chart JSON API（免額外爬蟲依賴）。"""
+    """直接讀取 Yahoo Finance v8 Chart JSON API。"""
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         url = f"https://{host}/v8/finance/chart/{symbol}?range={range_str}&interval={interval}"
         try:
@@ -196,8 +298,8 @@ def _fetch_yf_chart_json(symbol: str, range_str: str = "5d", interval: str = "1d
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_tw_quote(raw_code: str) -> dict[str, Any]:
-    """取得單檔台股最新報價與中文名稱。"""
-    code = normalize_tw_code(raw_code)
+    """取得單檔台股最新報價與中文名稱（支援代號或公司名稱）。"""
+    code = resolve_tw_stock_input(raw_code)
     if not code:
         return {
             "ok": False,
@@ -209,7 +311,7 @@ def fetch_tw_quote(raw_code: str) -> dict[str, Any]:
             "change_pct": 0.0,
             "ticker": "",
             "source": "",
-            "error": "請輸入股票代號",
+            "error": "請輸入股票代號或名稱",
         }
     mis_map = _query_twse_mis_batch([code])
     return _resolve_single_quote(code, mis_map.get(code))
@@ -217,7 +319,7 @@ def fetch_tw_quote(raw_code: str) -> dict[str, Any]:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_tw_quotes_batch(raw_codes: tuple[str, ...]) -> dict[str, dict[str, Any]]:
-    """批次取得多檔台股最新報價（先一次請求 TWSE MIS，缺漏再並行補齊）。"""
+    """批次取得多檔台股最新報價。"""
     codes = sorted({normalize_tw_code(c) for c in raw_codes if normalize_tw_code(c)})
     if not codes:
         return {}
@@ -251,8 +353,8 @@ def _fetch_tw_history_uncached(
     ticker_hint: str = "",
     interval: str = "1d",
 ) -> pd.DataFrame:
-    """抓取台股歷史日線或當日分鐘線 OHLCV 資料（純網路請求供快取層或執行緒呼叫）。"""
-    code = normalize_tw_code(raw_code)
+    """抓取台股歷史日線或當日分鐘線 OHLCV 資料。"""
+    code = resolve_tw_stock_input(raw_code)
     if not code:
         return pd.DataFrame()
 
@@ -303,7 +405,6 @@ def _fetch_tw_history_uncached(
 
 @st.cache_data(ttl=30, show_spinner=False)
 def fetch_tw_intraday(raw_code: str, interval: str = "1m", ticker_hint: str = "") -> pd.DataFrame:
-    """抓取當日台股即時走勢（30 秒更新快取）。"""
     return _fetch_tw_history_uncached(raw_code, period="1d", ticker_hint=ticker_hint, interval=interval)
 
 
@@ -312,7 +413,6 @@ def fetch_tw_intraday_batch(
     items: tuple[tuple[str, str], ...],
     interval: str = "1m",
 ) -> dict[str, pd.DataFrame]:
-    """並行抓取多檔台股當日即時走勢。"""
     clean_items = [(normalize_tw_code(c), tk) for c, tk in items if normalize_tw_code(c)]
     if not clean_items:
         return {}
@@ -334,7 +434,6 @@ def fetch_tw_intraday_batch(
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_tw_history(raw_code: str, period: str = "3mo", ticker_hint: str = "") -> pd.DataFrame:
-    """抓取單檔台股歷史日線 OHLCV 資料（含快取）。"""
     return _fetch_tw_history_uncached(raw_code, period=period, ticker_hint=ticker_hint, interval="1d")
 
 
@@ -343,7 +442,6 @@ def fetch_tw_histories_batch(
     items: tuple[tuple[str, str], ...],
     period: str = "3mo",
 ) -> dict[str, pd.DataFrame]:
-    """並行抓取多檔台股歷史日線資料。"""
     clean_items = [(normalize_tw_code(c), tk) for c, tk in items if normalize_tw_code(c)]
     if not clean_items:
         return {}
@@ -368,15 +466,14 @@ def _apply_chart_theme(
     dark_mode: bool = False,
     font_px: int = 16,
 ) -> alt.TopLevelMixin:
-    """套用黑白主題配色與字體大小到 Altair 圖表。"""
     bg_color = "#111827" if dark_mode else "#ffffff"
     fg_color = "#f1f5f9" if dark_mode else "#0f172a"
     grid_color = "rgba(148, 163, 184, 0.20)" if dark_mode else "rgba(148, 163, 184, 0.25)"
     axis_font = max(10, min(14, int(font_px * 0.72)))
-    title_font = max(13, min(18, int(font_px * 0.92)))
+    title_font = max(12, min(16, int(font_px * 0.85)))
 
     return (
-        chart.configure(background=bg_color)
+        chart.configure(background=bg_color, autosize=alt.AutoSizeParams(type="fit-x", contains="padding"))
         .configure_view(stroke=None, fill=bg_color)
         .configure_axis(
             labelColor=fg_color,
@@ -405,10 +502,9 @@ def build_single_stock_chart(
     chart_type: str = "line",
     dark_mode: bool = False,
     font_px: int = 16,
-    chart_height: int = 210,
+    chart_height: int = 165,
     is_intraday: bool = False,
 ) -> alt.VConcatChart:
-    """繪製單檔台股互動走勢圖（支援當日即時分鐘線與歷史日線）。"""
     df = hist_df.copy()
     df["MA5"] = df["Close"].rolling(5).mean().round(2)
     df["MA20"] = df["Close"].rolling(20).mean().round(2)
@@ -430,7 +526,6 @@ def build_single_stock_chart(
     y_min_val = min(y_min_raw, prev_close) if is_intraday else y_min_raw
     y_max_val = max(y_max_raw, prev_close) if is_intraday else y_max_raw
 
-    # 當日即時線若買入均價離今日價位太遠，不強迫撐開 Y 軸以免走勢壓成直線
     show_cost_line = False
     if avg_cost is not None and avg_cost > 0:
         if not is_intraday or (y_min_raw * 0.85 <= avg_cost <= y_max_raw * 1.15):
@@ -447,7 +542,7 @@ def build_single_stock_chart(
     tip_label = "時間" if is_intraday else "日期"
 
     base = alt.Chart(df).encode(
-        x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0))
+        x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5))
     )
 
     tooltips = [
@@ -490,15 +585,18 @@ def build_single_stock_chart(
         )
         layers.extend([area, line])
 
+    max_date = df["Date"].max()
+    min_date = df["Date"].min()
+
     if is_intraday:
-        prev_df = pd.DataFrame({"prev": [prev_close], "label": [f"昨收 {prev_close:,.2f}"]})
+        prev_df = pd.DataFrame({"prev": [prev_close], "dt": [max_date], "label": [f"昨收 {prev_close:,.2f}"]})
         prev_rule = alt.Chart(prev_df).mark_rule(
             color="#94a3b8", strokeDash=[4, 4], strokeWidth=1.5
         ).encode(y="prev:Q")
         prev_text = alt.Chart(prev_df).mark_text(
-            align="right", dx=-6, dy=-8, color="#94a3b8", fontWeight="bold"
+            align="right", dx=-4, dy=-7, color="#94a3b8", fontWeight="bold"
         ).encode(
-            x=alt.value(9999),
+            x="dt:T",
             y="prev:Q",
             text="label:N",
         )
@@ -513,14 +611,14 @@ def build_single_stock_chart(
         layers.extend([ma5_line, ma20_line])
 
     if show_cost_line and avg_cost is not None:
-        cost_df = pd.DataFrame({"cost": [avg_cost], "label": [f"買入均價 {avg_cost:,.2f}"]})
+        cost_df = pd.DataFrame({"cost": [avg_cost], "dt": [min_date], "label": [f"均價 {avg_cost:,.2f}"]})
         cost_rule = alt.Chart(cost_df).mark_rule(
             color="#a855f7", strokeDash=[6, 4], strokeWidth=1.8
         ).encode(y="cost:Q")
         cost_text = alt.Chart(cost_df).mark_text(
-            align="left", dx=6, dy=-8, color="#a855f7", fontWeight="bold"
+            align="left", dx=4, dy=-7, color="#a855f7", fontWeight="bold"
         ).encode(
-            x=alt.value(0),
+            x="dt:T",
             y="cost:Q",
             text="label:N",
         )
@@ -528,18 +626,18 @@ def build_single_stock_chart(
 
     display_title = f"{code} {name}".strip() if name and name != code else code
     if is_intraday:
-        cost_hint = f"｜買入均價 {avg_cost:,.2f}" if (avg_cost and avg_cost > 0) else ""
-        title_str = f"{display_title} 當日即時走勢（灰虛線 昨收 {prev_close:,.2f}{cost_hint}）"
+        cost_hint = f"｜均價 {avg_cost:,.2f}" if (avg_cost and avg_cost > 0) else ""
+        title_str = f"{display_title} 當日走勢（昨收 {prev_close:,.2f}{cost_hint}）"
     else:
-        title_str = f"{display_title} 走勢（橘虛線 MA5｜藍線 MA20｜紫虛線 買入均價）"
+        title_str = f"{display_title} 走勢（橘MA5｜藍MA20｜紫均價）"
 
-    price_chart = alt.layer(*layers).properties(title=title_str, height=chart_height)
+    price_chart = alt.layer(*layers).properties(title=title_str, width=340, height=chart_height)
 
     vol_chart = (
         alt.Chart(df)
         .mark_bar(opacity=0.7)
         .encode(
-            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0)),
+            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5)),
             y=alt.Y("Lots:Q", title="張數"),
             color=alt.Color(
                 "TrendColor:N",
@@ -551,7 +649,7 @@ def build_single_stock_chart(
                 alt.Tooltip("Lots:Q", title="成交量(張)", format=",.0f"),
             ],
         )
-        .properties(height=55)
+        .properties(width=340, height=48)
     )
 
     combined = alt.vconcat(price_chart, vol_chart, spacing=4).resolve_scale(x="shared")
@@ -562,10 +660,9 @@ def build_multi_stock_compare_chart(
     histories: dict[str, tuple[str, pd.DataFrame]],
     dark_mode: bool = False,
     font_px: int = 16,
-    chart_height: int = 210,
+    chart_height: int = 165,
     is_intraday: bool = False,
 ) -> alt.Chart:
-    """多檔股票同期間或當日即時累積報酬率 (%) 比較圖。"""
     frames: list[pd.DataFrame] = []
     for code, (name, df) in histories.items():
         if df.empty:
@@ -606,7 +703,7 @@ def build_multi_stock_compare_chart(
         alt.Chart(merged)
         .mark_line(strokeWidth=2.1)
         .encode(
-            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0)),
+            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5)),
             y=alt.Y("ReturnPct:Q", title="漲跌幅 (%)"),
             color=alt.Color("Stock:N", title="股票", legend=alt.Legend(orient="top")),
             tooltip=[
@@ -619,7 +716,7 @@ def build_multi_stock_compare_chart(
 
     chart = (
         alt.layer(zero_line, lines)
-        .properties(title=title_str, height=chart_height)
+        .properties(title=title_str, width=340, height=chart_height)
         .interactive()
     )
     return _apply_chart_theme(chart, dark_mode=dark_mode, font_px=font_px)
