@@ -1,4 +1,4 @@
-"""台股個人與團隊收益統計網頁 (Streamlit 主程式 - 支援手機瀏覽 / 黑白主題 / 台新稅費計算)。"""
+"""台股個人與團隊收益統計網頁 (Streamlit 主程式 - 支援手機瀏覽 / 深色與白天主題 / 台新稅費計算)。"""
 
 from __future__ import annotations
 
@@ -44,21 +44,20 @@ st.set_page_config(
 )
 
 FONT_SIZE_PRESETS: dict[str, int] = {
-    "14px": 14,
-    "16px": 16,
-    "18px": 18,
-    "21px": 21,
+    "字體：小 (14px)": 14,
+    "字體：標準 (16px)": 16,
+    "字體：大 (18px)": 18,
+    "字體：特大 (21px)": 21,
 }
 
 CHART_HEIGHT_PRESETS: dict[str, int] = {
-    "精簡": 180,
+    "精簡（手機推薦）": 180,
     "標準": 230,
     "較大": 285,
 }
 
-# 台新證券電子下單手續費折數預設（預設 2.8 折；可於設定區微調）
 TAISHIN_DISCOUNT_PRESETS: dict[str, float] = {
-    "台新 2.8折 (預設)": 0.28,
+    "台新 2.8折 (一般戶預設)": 0.28,
     "台新 2折": 0.20,
     "台新 1.8折": 0.18,
     "台新 1折": 0.10,
@@ -79,12 +78,7 @@ def _calc_taishin_net_metrics(
     cur_price: float | None,
     fee_discount: float = 0.28,
 ) -> dict[str, float]:
-    """依台新證券電子下單規則計算含手續費總成本、預估賣出淨市值（扣手續費與證交稅）及淨損益。
-
-    規則說明：
-    - 買進/賣出手續費率：0.1425% × 折數，無條件捨去；盤中零股(<1000股)低消 1 元，整股(>=1000股)低消 20 元。
-    - 證交稅（僅賣出收取）：ETF（00開頭）0.1%，一般股票 0.3%，無條件捨去。
-    """
+    """依台新證券電子下單規則計算含手續費總成本、預估賣出淨市值（扣手續費與證交稅）及淨損益。"""
     raw_buy = shares * avg_cost
     min_fee = 1.0 if shares < 1000 else 20.0
     buy_fee = float(max(min_fee, math.floor(raw_buy * 0.001425 * fee_discount))) if raw_buy > 0 else 0.0
@@ -131,9 +125,9 @@ def _init_session_state() -> None:
         "selected_codes": None,
         "selected_members": None,
         "dark_mode": False,
-        "font_label": "14px",
-        "chart_height_label": "精簡",
-        "fee_preset_label": "台新 2.8折 (預設)",
+        "font_label": "字體：標準 (16px)",
+        "chart_height_label": "精簡（手機推薦）",
+        "fee_preset_label": "台新 2.8折 (一般戶預設)",
         "include_fees": True,
         "trend_code_input": "0050",
     }
@@ -174,14 +168,20 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
     st.markdown(
         f"""
         <style>
-        html, body, .stApp {{
+        html, body, .stApp,
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"],
+        [data-testid="stMainBlockContainer"] {{
             background-color: {bg} !important;
             color: {text} !important;
             font-size: {font_px}px !important;
             overflow-x: hidden !important;
         }}
-        [data-testid="stHeader"] {{
+        [data-testid="stHeader"],
+        [data-testid="stToolbar"],
+        [data-testid="stDecoration"] {{
             background-color: {bg} !important;
+            color: {text} !important;
         }}
         [data-testid="stSidebar"], [data-testid="stSidebarContent"] {{
             background-color: {surface} !important;
@@ -190,16 +190,15 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         .block-container {{
             max-width: 900px !important;
-            padding-top: 0.75rem !important;
+            padding-top: 0.85rem !important;
             padding-bottom: 2.2rem !important;
-            padding-left: 0.75rem !important;
-            padding-right: 0.75rem !important;
+            padding-left: 0.8rem !important;
+            padding-right: 0.8rem !important;
         }}
-        /* 讓頂部精簡工具列在手機上也強制並排同一列、縮小內距 */
-        .top-toolbar + div [data-testid="stHorizontalBlock"],
+        /* 讓頂部第一排（深色/白天切換 + 字體大小 + 刷新/登出）在手機上保持清晰並排 */
         [data-testid="stHorizontalBlock"]:first-of-type {{
             flex-wrap: nowrap !important;
-            gap: 4px !important;
+            gap: 6px !important;
             align-items: center !important;
         }}
         [data-testid="stHorizontalBlock"]:first-of-type > [data-testid="column"] {{
@@ -208,11 +207,11 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         [data-testid="stHorizontalBlock"]:first-of-type button,
         [data-testid="stHorizontalBlock"]:first-of-type [data-baseweb="select"] > div {{
-            min-height: 34px !important;
-            height: 34px !important;
-            padding-left: 6px !important;
-            padding-right: 6px !important;
-            font-size: 12px !important;
+            min-height: 38px !important;
+            height: 38px !important;
+            padding-left: 8px !important;
+            padding-right: 8px !important;
+            font-size: 13px !important;
         }}
         /* 防止手機上 Altair 圖表超出螢幕產生右側空白 */
         [data-testid="stArrowVegaLiteChart"],
@@ -224,7 +223,7 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         .stApp h1 {{
             font-size: {h1_px}px !important;
             color: {text} !important;
-            margin: 0.25rem 0 0.35rem 0 !important;
+            margin: 0.3rem 0 0.4rem 0 !important;
         }}
         .stApp h2, .stApp h3 {{
             font-size: {h2_px}px !important;
@@ -261,10 +260,22 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
             border-color: {border} !important;
             font-size: {font_px}px !important;
         }}
+        [data-baseweb="select"] span,
+        [data-baseweb="select"] input {{
+            color: {text} !important;
+        }}
         [data-baseweb="popover"] ul,
-        [data-baseweb="menu"] {{
+        [data-baseweb="menu"],
+        [role="listbox"] {{
             background-color: {surface} !important;
             color: {text} !important;
+        }}
+        [role="option"] {{
+            background-color: {surface} !important;
+            color: {text} !important;
+        }}
+        [role="option"]:hover {{
+            background-color: {surface_alt} !important;
         }}
         button[kind="secondary"], button[data-testid="stBaseButton-secondary"] {{
             background-color: {btn_bg} !important;
@@ -363,9 +374,9 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         @media (max-width: 768px) {{
             .block-container {{
-                padding-top: 0.55rem !important;
-                padding-left: 0.55rem !important;
-                padding-right: 0.55rem !important;
+                padding-top: 0.65rem !important;
+                padding-left: 0.65rem !important;
+                padding-right: 0.65rem !important;
             }}
             .kpi-grid {{
                 grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -398,61 +409,47 @@ def _clear_all_caches() -> None:
     fetch_tw_intraday_batch.clear()
 
 
-def _render_unified_top_bar(is_logged_in: bool) -> tuple[bool, int, int]:
-    """將「主題、字體、精簡尺寸、刷新、登出」全部縮小整合在同一排。"""
+def _render_unified_top_bar(is_logged_in: bool) -> tuple[bool, int]:
+    """頂部工具列：清楚顯示「深色/白天切換」與「字體大小」，登入後並排「刷新」與「登出」。"""
     if is_logged_in:
-        c_theme, c_font, c_chart, c_refresh, c_logout = st.columns([0.75, 1.05, 1.0, 0.85, 0.85], gap="small")
+        c_theme, c_font, c_refresh, c_logout = st.columns([1.15, 1.45, 0.85, 0.85], gap="small")
     else:
-        c_theme, c_font, c_chart = st.columns([1.0, 1.1, 1.1], gap="small")
+        c_theme, c_font = st.columns([1.0, 1.3], gap="small")
         c_refresh = None
         c_logout = None
 
     with c_theme:
-        btn_label = "☀️" if st.session_state.dark_mode else "🌙"
+        btn_label = "☀️ 白天模式" if st.session_state.dark_mode else "🌙 深色模式"
         st.button(btn_label, use_container_width=True, key="btn_toggle_theme", on_click=_toggle_theme_cb)
 
     with c_font:
         font_keys = list(FONT_SIZE_PRESETS.keys())
-        font_idx = font_keys.index(st.session_state.font_label) if st.session_state.font_label in font_keys else 0
+        if st.session_state.font_label not in font_keys:
+            st.session_state.font_label = font_keys[1]
+        font_idx = font_keys.index(st.session_state.font_label)
         st.session_state.font_label = st.selectbox(
-            "字體",
+            "字體大小",
             font_keys,
             index=font_idx,
             label_visibility="collapsed",
             key="sel_font_size",
         )
 
-    with c_chart:
-        chart_keys = list(CHART_HEIGHT_PRESETS.keys())
-        chart_idx = (
-            chart_keys.index(st.session_state.chart_height_label)
-            if st.session_state.chart_height_label in chart_keys
-            else 0
-        )
-        st.session_state.chart_height_label = st.selectbox(
-            "尺寸",
-            chart_keys,
-            index=chart_idx,
-            label_visibility="collapsed",
-            key="sel_chart_height",
-        )
-
     if is_logged_in and c_refresh is not None and c_logout is not None:
         with c_refresh:
-            if st.button("🔄刷新", use_container_width=True, key="btn_top_refresh"):
+            if st.button("🔄 刷新", use_container_width=True, key="btn_top_refresh"):
                 _clear_all_caches()
                 st.rerun()
         with c_logout:
-            if st.button("🚪登出", use_container_width=True, key="btn_top_logout"):
+            if st.button("🚪 登出", use_container_width=True, key="btn_top_logout"):
                 st.session_state.current_user = None
                 st.session_state.selected_codes = None
                 st.session_state.selected_members = None
                 st.rerun()
 
     dark_mode = bool(st.session_state.dark_mode)
-    font_px = FONT_SIZE_PRESETS.get(st.session_state.font_label, 14)
-    chart_height = CHART_HEIGHT_PRESETS.get(st.session_state.chart_height_label, 180)
-    return dark_mode, font_px, chart_height
+    font_px = FONT_SIZE_PRESETS.get(st.session_state.font_label, 16)
+    return dark_mode, font_px
 
 
 def _refresh_gas_status() -> dict[str, Any]:
@@ -553,7 +550,7 @@ def _render_kpi_cards(
 
 
 def _render_html_table(headers: list[tuple[str, bool]], rows_html: list[str]) -> None:
-    """輸出跟隨黑白主題與字體大小、在手機可左右滑動的表格。"""
+    """輸出跟隨深色/白天主題與字體大小、在手機可左右滑動的表格。"""
     th_cells = "".join(
         f'<th class="{"left" if is_left else ""}">{html.escape(title)}</th>'
         for title, is_left in headers
@@ -836,7 +833,6 @@ def _render_trend_section(
     selected_df: pd.DataFrame | None,
     dark_mode: bool,
     font_px: int,
-    chart_height: int,
     fallback_code: str = "0050",
 ) -> None:
     st.subheader("📉 股票走勢查詢")
@@ -852,7 +848,6 @@ def _render_trend_section(
         for _, row in grouped.iterrows():
             holding_map[str(row["代號"])] = row.to_dict()
 
-    # 讓使用者可以從持股一鍵帶入，也可以直接輸入任意台股代號（如 2330、00878、6488）
     col_in, col_pick = st.columns([1.25, 1.35], gap="small")
     with col_pick:
         quick_options = ["🔎 自訂輸入代號"] + (grouped["股票標籤"].tolist() if not grouped.empty else [])
@@ -887,7 +882,7 @@ def _render_trend_section(
         focus_ticker = q.get("ticker", f"{focus_code}.TW")
         focus_avg_cost = None
 
-    col_period, col_style = st.columns([1.2, 1.0], gap="small")
+    col_period, col_style, col_height = st.columns([1.1, 1.0, 1.1], gap="small")
     with col_period:
         period_label = st.selectbox("走勢區間", list(PERIOD_OPTIONS.keys()), index=0, key="trend_period")
         period_code = PERIOD_OPTIONS[period_label]
@@ -896,6 +891,21 @@ def _render_trend_section(
     with col_style:
         chart_style_label = st.selectbox("圖表類型", ["折線走勢", "K線圖"], index=0, key="trend_style")
         chart_style = "candlestick" if chart_style_label == "K線圖" else "line"
+
+    with col_height:
+        chart_keys = list(CHART_HEIGHT_PRESETS.keys())
+        chart_idx = (
+            chart_keys.index(st.session_state.chart_height_label)
+            if st.session_state.chart_height_label in chart_keys
+            else 0
+        )
+        st.session_state.chart_height_label = st.selectbox(
+            "走勢圖高度",
+            chart_keys,
+            index=chart_idx,
+            key="sel_chart_height",
+        )
+    chart_height = CHART_HEIGHT_PRESETS.get(st.session_state.chart_height_label, 180)
 
     with st.spinner(f"載入 {focus_code} {focus_name} 走勢中..."):
         if is_intraday:
@@ -1043,7 +1053,6 @@ def _render_dashboard(
     current_user: dict[str, Any],
     dark_mode: bool,
     font_px: int,
-    chart_height: int,
 ) -> None:
     is_all = current_user["user_id"] == "ALL"
 
@@ -1065,7 +1074,6 @@ def _render_dashboard(
             None,
             dark_mode=dark_mode,
             font_px=font_px,
-            chart_height=chart_height,
             fallback_code="0050",
         )
         st.divider()
@@ -1077,7 +1085,6 @@ def _render_dashboard(
     fee_discount = TAISHIN_DISCOUNT_PRESETS.get(st.session_state.get("fee_preset_label", ""), 0.28)
     df = _enrich_holdings(holdings, nick_by_uid, include_fees=include_fees, fee_discount=fee_discount)
 
-    # 1. ALL 帳號：選擇要看的成員
     filtered_df = df.copy()
     if is_all:
         member_names = sorted(filtered_df["成員"].unique().tolist())
@@ -1091,7 +1098,6 @@ def _render_dashboard(
             return
         filtered_df = filtered_df[filtered_df["成員"].isin(selected_members)]
 
-    # 2. 選擇要計算收益的持股
     available_labels = filtered_df["股票標籤"].drop_duplicates().tolist()
     if (
         st.session_state.selected_codes is None
@@ -1124,7 +1130,6 @@ def _render_dashboard(
 
     view_df = filtered_df[filtered_df["股票標籤"].isin(selected_labels)].copy()
 
-    # 3. 收益總覽 KPI（含台新手續費與證交稅）
     total_cost = float(view_df["投入成本"].sum())
     total_value = float(view_df["目前市值"].sum())
     total_pnl = float(view_df["未實現損益"].sum())
@@ -1132,23 +1137,19 @@ def _render_dashboard(
     total_ret_pct = (total_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
     _render_kpi_cards(total_cost, total_value, total_pnl, total_ret_pct, total_fees, include_fees)
 
-    # 4. 走勢圖（支援任意台股代號查詢 + 持股快選）
     _render_trend_section(
         view_df,
         dark_mode=dark_mode,
         font_px=font_px,
-        chart_height=chart_height,
     )
 
     if is_all and view_df["成員"].nunique() > 1:
         with st.expander("👥 各成員目前收益小計", expanded=True):
             _render_member_summary_table(view_df)
 
-    # 5. 持股收益明細表
     st.subheader("📋 持股收益明細")
     _render_holdings_table(view_df, is_all=is_all, include_fees=include_fees)
 
-    # 6. 新增與修改 / 刪除持股
     _render_add_holding_section(current_user, all_users, expanded_default=False)
 
     with st.expander("🛠️ 修改或刪除持股紀錄", expanded=False):
@@ -1227,7 +1228,7 @@ def _render_dashboard(
 def main() -> None:
     _init_session_state()
     is_logged_in = st.session_state.current_user is not None
-    dark_mode, font_px, chart_height = _render_unified_top_bar(is_logged_in=is_logged_in)
+    dark_mode, font_px = _render_unified_top_bar(is_logged_in=is_logged_in)
     _inject_theme_css(dark_mode=dark_mode, font_px=font_px)
 
     if not is_logged_in:
@@ -1238,7 +1239,6 @@ def main() -> None:
             st.session_state.current_user,
             dark_mode=dark_mode,
             font_px=font_px,
-            chart_height=chart_height,
         )
 
 
