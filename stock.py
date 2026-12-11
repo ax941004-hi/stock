@@ -58,11 +58,11 @@ CHART_HEIGHT_PRESETS: dict[str, int] = {
 }
 
 TAISHIN_DISCOUNT_PRESETS: dict[str, float] = {
+    "無折扣 (原價)": 1.00,
     "台新 2.8折 (一般戶)": 0.28,
     "台新 2折": 0.20,
     "台新 1.8折": 0.18,
     "台新 1折": 0.10,
-    "無折扣 (原價)": 1.00,
 }
 
 
@@ -127,7 +127,7 @@ def _init_session_state() -> None:
         "dark_mode": False,
         "font_label": "字體：標準 (16px)",
         "chart_height_label": "精簡",
-        "fee_preset_label": "台新 2.8折 (一般戶)",
+        "fee_preset_label":"無折扣 (原價)",
         "include_fees": True,
         "trend_code_input": "0050",
     }
