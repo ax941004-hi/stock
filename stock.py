@@ -1,9 +1,10 @@
-"""台股個人與團隊收益統計網頁 (Streamlit 主程式 - 支援手機瀏覽 / 黑白主題 / 字體調整)。"""
+"""台股個人與團隊收益統計網頁 (Streamlit 主程式 - 支援手機瀏覽 / 黑白主題 / 台新稅費計算)。"""
 
 from __future__ import annotations
 
 from datetime import datetime
 import html
+import math
 from typing import Any
 
 import pandas as pd
@@ -43,17 +44,83 @@ st.set_page_config(
 )
 
 FONT_SIZE_PRESETS: dict[str, int] = {
-    "小 (14px)": 14,
-    "標準 (16px)": 16,
-    "大 (18px)": 18,
-    "特大 (21px)": 21,
+    "14px": 14,
+    "16px": 16,
+    "18px": 18,
+    "21px": 21,
 }
 
 CHART_HEIGHT_PRESETS: dict[str, int] = {
-    "精簡（手機推薦）": 185,
+    "精簡": 180,
     "標準": 230,
     "較大": 285,
 }
+
+# 台新證券電子下單手續費折數預設（預設 2.8 折；可於設定區微調）
+TAISHIN_DISCOUNT_PRESETS: dict[str, float] = {
+    "台新 2.8折 (預設)": 0.28,
+    "台新 2折": 0.20,
+    "台新 1.8折": 0.18,
+    "台新 1折": 0.10,
+    "無折扣 (原價)": 1.00,
+}
+
+
+def _is_tw_etf(code: str) -> bool:
+    """判斷是否為台股 ETF（00 開頭，如 0050、00878、006208，證交稅為 0.1%）。"""
+    clean = normalize_tw_code(code)
+    return clean.startswith("00")
+
+
+def _calc_taishin_net_metrics(
+    code: str,
+    shares: float,
+    avg_cost: float,
+    cur_price: float | None,
+    fee_discount: float = 0.28,
+) -> dict[str, float]:
+    """依台新證券電子下單規則計算含手續費總成本、預估賣出淨市值（扣手續費與證交稅）及淨損益。
+
+    規則說明：
+    - 買進/賣出手續費率：0.1425% × 折數，無條件捨去；盤中零股(<1000股)低消 1 元，整股(>=1000股)低消 20 元。
+    - 證交稅（僅賣出收取）：ETF（00開頭）0.1%，一般股票 0.3%，無條件捨去。
+    """
+    raw_buy = shares * avg_cost
+    min_fee = 1.0 if shares < 1000 else 20.0
+    buy_fee = float(max(min_fee, math.floor(raw_buy * 0.001425 * fee_discount))) if raw_buy > 0 else 0.0
+    total_cost = raw_buy + buy_fee
+
+    if cur_price is None or cur_price <= 0:
+        return {
+            "buy_fee": buy_fee,
+            "sell_fee": 0.0,
+            "sell_tax": 0.0,
+            "total_fees": buy_fee,
+            "total_cost": total_cost,
+            "net_market_value": total_cost,
+            "net_pnl": 0.0,
+            "net_ret_pct": 0.0,
+        }
+
+    raw_sell = shares * cur_price
+    sell_fee = float(max(min_fee, math.floor(raw_sell * 0.001425 * fee_discount)))
+    tax_rate = 0.001 if _is_tw_etf(code) else 0.003
+    sell_tax = float(math.floor(raw_sell * tax_rate))
+
+    net_market_value = raw_sell - sell_fee - sell_tax
+    net_pnl = net_market_value - total_cost
+    net_ret_pct = (net_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
+
+    return {
+        "buy_fee": buy_fee,
+        "sell_fee": sell_fee,
+        "sell_tax": sell_tax,
+        "total_fees": buy_fee + sell_fee + sell_tax,
+        "total_cost": total_cost,
+        "net_market_value": net_market_value,
+        "net_pnl": net_pnl,
+        "net_ret_pct": net_ret_pct,
+    }
 
 
 def _init_session_state() -> None:
@@ -64,8 +131,11 @@ def _init_session_state() -> None:
         "selected_codes": None,
         "selected_members": None,
         "dark_mode": False,
-        "font_label": "標準 (16px)",
-        "chart_height_label": "精簡（手機推薦）",
+        "font_label": "14px",
+        "chart_height_label": "精簡",
+        "fee_preset_label": "台新 2.8折 (預設)",
+        "include_fees": True,
+        "trend_code_input": "0050",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -96,9 +166,9 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         btn_hover = "#e2e8f0"
         table_hover = "rgba(15, 23, 42, 0.04)"
 
-    h1_px = int(round(font_px * 1.55))
-    h2_px = int(round(font_px * 1.25))
-    kpi_val_px = int(round(font_px * 1.35))
+    h1_px = int(round(font_px * 1.45))
+    h2_px = int(round(font_px * 1.2))
+    kpi_val_px = int(round(font_px * 1.3))
     small_px = max(12, int(round(font_px * 0.85)))
 
     st.markdown(
@@ -108,6 +178,7 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
             background-color: {bg} !important;
             color: {text} !important;
             font-size: {font_px}px !important;
+            overflow-x: hidden !important;
         }}
         [data-testid="stHeader"] {{
             background-color: {bg} !important;
@@ -119,15 +190,41 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         .block-container {{
             max-width: 900px !important;
-            padding-top: 1.2rem !important;
-            padding-bottom: 2.5rem !important;
-            padding-left: 1rem !important;
-            padding-right: 1rem !important;
+            padding-top: 0.75rem !important;
+            padding-bottom: 2.2rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+        }}
+        /* 讓頂部精簡工具列在手機上也強制並排同一列、縮小內距 */
+        .top-toolbar + div [data-testid="stHorizontalBlock"],
+        [data-testid="stHorizontalBlock"]:first-of-type {{
+            flex-wrap: nowrap !important;
+            gap: 4px !important;
+            align-items: center !important;
+        }}
+        [data-testid="stHorizontalBlock"]:first-of-type > [data-testid="column"] {{
+            min-width: 0 !important;
+            padding: 0 !important;
+        }}
+        [data-testid="stHorizontalBlock"]:first-of-type button,
+        [data-testid="stHorizontalBlock"]:first-of-type [data-baseweb="select"] > div {{
+            min-height: 34px !important;
+            height: 34px !important;
+            padding-left: 6px !important;
+            padding-right: 6px !important;
+            font-size: 12px !important;
+        }}
+        /* 防止手機上 Altair 圖表超出螢幕產生右側空白 */
+        [data-testid="stArrowVegaLiteChart"],
+        .vega-embed {{
+            width: 100% !important;
+            max-width: 100% !important;
+            overflow-x: hidden !important;
         }}
         .stApp h1 {{
             font-size: {h1_px}px !important;
             color: {text} !important;
-            margin-bottom: 0.3rem !important;
+            margin: 0.25rem 0 0.35rem 0 !important;
         }}
         .stApp h2, .stApp h3 {{
             font-size: {h2_px}px !important;
@@ -181,11 +278,11 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         .kpi-grid {{
             display: grid;
             grid-template-columns: repeat(4, minmax(0, 1fr));
-            gap: 10px;
-            margin: 10px 0 14px 0;
+            gap: 8px;
+            margin: 8px 0 12px 0;
         }}
         .kpi-card {{
-            padding: 12px 14px;
+            padding: 10px 12px;
             border-radius: 12px;
             border: 1px solid {border};
             background-color: {surface};
@@ -193,13 +290,18 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         .kpi-label {{
             font-size: {small_px}px;
             color: {muted};
-            margin-bottom: 4px;
+            margin-bottom: 3px;
         }}
         .kpi-value {{
             font-size: {kpi_val_px}px;
             font-weight: 700;
             line-height: 1.2;
             word-break: break-word;
+        }}
+        .kpi-sub {{
+            font-size: 11px;
+            color: {muted};
+            margin-top: 3px;
         }}
         .tw-up {{ color: #ef4444 !important; font-weight: 700; }}
         .tw-down {{ color: #22c55e !important; font-weight: 700; }}
@@ -242,7 +344,7 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
             color: {muted};
             font-weight: 700;
             text-align: right;
-            padding: 10px 12px;
+            padding: 9px 10px;
             border-bottom: 1px solid {border};
         }}
         table.stock-table th.left, table.stock-table td.left {{
@@ -250,7 +352,7 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         table.stock-table td {{
             text-align: right;
-            padding: 9px 12px;
+            padding: 8px 10px;
             border-bottom: 1px solid {border};
         }}
         table.stock-table tr:last-child td {{
@@ -261,19 +363,19 @@ def _inject_theme_css(dark_mode: bool, font_px: int) -> None:
         }}
         @media (max-width: 768px) {{
             .block-container {{
-                padding-top: 0.75rem !important;
-                padding-left: 0.65rem !important;
-                padding-right: 0.65rem !important;
+                padding-top: 0.55rem !important;
+                padding-left: 0.55rem !important;
+                padding-right: 0.55rem !important;
             }}
             .kpi-grid {{
                 grid-template-columns: repeat(2, minmax(0, 1fr));
-                gap: 8px;
+                gap: 7px;
             }}
             .kpi-card {{
-                padding: 10px 12px;
+                padding: 9px 10px;
             }}
             table.stock-table th, table.stock-table td {{
-                padding: 8px 9px;
+                padding: 7px 8px;
             }}
         }}
         </style>
@@ -296,22 +398,30 @@ def _clear_all_caches() -> None:
     fetch_tw_intraday_batch.clear()
 
 
-def _render_appearance_bar() -> tuple[bool, int, int]:
-    """在頁面頂部提供手機也能一鍵點擊的黑白切換、字體大小與圖表尺寸控制。"""
-    c_theme, c_font, c_chart = st.columns([1.0, 1.15, 1.25])
+def _render_unified_top_bar(is_logged_in: bool) -> tuple[bool, int, int]:
+    """將「主題、字體、精簡尺寸、刷新、登出」全部縮小整合在同一排。"""
+    if is_logged_in:
+        c_theme, c_font, c_chart, c_refresh, c_logout = st.columns([0.75, 1.05, 1.0, 0.85, 0.85], gap="small")
+    else:
+        c_theme, c_font, c_chart = st.columns([1.0, 1.1, 1.1], gap="small")
+        c_refresh = None
+        c_logout = None
+
     with c_theme:
-        btn_label = "☀️ 切換白底" if st.session_state.dark_mode else "🌙 切換黑底"
+        btn_label = "☀️" if st.session_state.dark_mode else "🌙"
         st.button(btn_label, use_container_width=True, key="btn_toggle_theme", on_click=_toggle_theme_cb)
+
     with c_font:
         font_keys = list(FONT_SIZE_PRESETS.keys())
-        font_idx = font_keys.index(st.session_state.font_label) if st.session_state.font_label in font_keys else 1
+        font_idx = font_keys.index(st.session_state.font_label) if st.session_state.font_label in font_keys else 0
         st.session_state.font_label = st.selectbox(
-            "字體大小",
+            "字體",
             font_keys,
             index=font_idx,
             label_visibility="collapsed",
             key="sel_font_size",
         )
+
     with c_chart:
         chart_keys = list(CHART_HEIGHT_PRESETS.keys())
         chart_idx = (
@@ -320,16 +430,28 @@ def _render_appearance_bar() -> tuple[bool, int, int]:
             else 0
         )
         st.session_state.chart_height_label = st.selectbox(
-            "走勢圖高度",
+            "尺寸",
             chart_keys,
             index=chart_idx,
             label_visibility="collapsed",
             key="sel_chart_height",
         )
 
+    if is_logged_in and c_refresh is not None and c_logout is not None:
+        with c_refresh:
+            if st.button("🔄刷新", use_container_width=True, key="btn_top_refresh"):
+                _clear_all_caches()
+                st.rerun()
+        with c_logout:
+            if st.button("🚪登出", use_container_width=True, key="btn_top_logout"):
+                st.session_state.current_user = None
+                st.session_state.selected_codes = None
+                st.session_state.selected_members = None
+                st.rerun()
+
     dark_mode = bool(st.session_state.dark_mode)
-    font_px = FONT_SIZE_PRESETS.get(st.session_state.font_label, 16)
-    chart_height = CHART_HEIGHT_PRESETS.get(st.session_state.chart_height_label, 185)
+    font_px = FONT_SIZE_PRESETS.get(st.session_state.font_label, 14)
+    chart_height = CHART_HEIGHT_PRESETS.get(st.session_state.chart_height_label, 180)
     return dark_mode, font_px, chart_height
 
 
@@ -394,10 +516,14 @@ def _render_kpi_cards(
     total_value: float,
     total_pnl: float,
     total_ret_pct: float,
+    total_fees: float,
+    include_fees: bool,
 ) -> None:
     pnl_cls = _profit_css_class(total_pnl)
     sign = "+" if total_pnl > 0 else ""
     pct_sign = "+" if total_ret_pct > 0 else ""
+    fee_note = f"含買入手續費（總稅費約 {total_fees:,.0f} 元）" if include_fees else "未計手續費與證交稅"
+    val_note = "已扣賣出手續費與證交稅" if include_fees else "未扣賣出稅費"
 
     st.markdown(
         f"""
@@ -405,17 +531,19 @@ def _render_kpi_cards(
             <div class="kpi-card">
                 <div class="kpi-label">總投入成本</div>
                 <div class="kpi-value">NT$ {total_cost:,.0f}</div>
+                <div class="kpi-sub">{fee_note}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">目前總市值</div>
+                <div class="kpi-label">目前淨市值</div>
                 <div class="kpi-value">NT$ {total_value:,.0f}</div>
+                <div class="kpi-sub">{val_note}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">目前收益（損益）</div>
+                <div class="kpi-label">目前淨收益（損益）</div>
                 <div class="kpi-value {pnl_cls}">{sign}{total_pnl:,.0f} 元</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">總報酬率</div>
+                <div class="kpi-label">淨報酬率</div>
                 <div class="kpi-value {pnl_cls}">{pct_sign}{total_ret_pct:.2f}%</div>
             </div>
         </div>
@@ -516,17 +644,25 @@ def _render_sidebar(current_user: dict[str, Any]) -> None:
         st.markdown(f"### 👋 {current_user['nickname']}")
         st.caption(f"身份：{role_text}")
 
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("🔄 刷新股價", use_container_width=True):
-                _clear_all_caches()
-                st.rerun()
-        with b2:
-            if st.button("🚪 登出", use_container_width=True):
-                st.session_state.current_user = None
-                st.session_state.selected_codes = None
-                st.session_state.selected_members = None
-                st.rerun()
+        st.divider()
+        st.markdown("#### 🏦 台新證券稅費設定")
+        st.session_state.include_fees = st.checkbox(
+            "扣除台新手續費與證交稅",
+            value=bool(st.session_state.include_fees),
+        )
+        preset_keys = list(TAISHIN_DISCOUNT_PRESETS.keys())
+        preset_idx = (
+            preset_keys.index(st.session_state.fee_preset_label)
+            if st.session_state.fee_preset_label in preset_keys
+            else 0
+        )
+        st.session_state.fee_preset_label = st.selectbox(
+            "手續費折數",
+            preset_keys,
+            index=preset_idx,
+            disabled=not st.session_state.include_fees,
+        )
+        st.caption("零股低消 1 元、整股低消 20 元；ETF 證交稅 0.1%、一般股票 0.3%。")
 
         st.divider()
         _render_connection_status(st.container())
@@ -626,6 +762,8 @@ def _render_add_holding_section(
 def _enrich_holdings(
     holdings: list[dict[str, Any]],
     nick_by_uid: dict[str, str],
+    include_fees: bool = True,
+    fee_discount: float = 0.28,
 ) -> pd.DataFrame:
     records: list[dict[str, Any]] = []
     unique_codes = tuple(sorted({normalize_tw_code(h["stock_code"]) for h in holdings if h.get("stock_code")}))
@@ -636,20 +774,36 @@ def _enrich_holdings(
         q = quotes.get(code, {})
         shares = float(h.get("shares") or 0)
         avg_cost = float(h.get("avg_cost") or 0)
-        cost_total = shares * avg_cost
+        raw_cost_total = shares * avg_cost
 
         cur_price = q.get("price") if q.get("ok") else None
         display_name = (h.get("stock_name") or "").strip() or (q.get("name") or code)
-        if cur_price is not None:
-            market_value = shares * cur_price
-            pnl = market_value - cost_total
-            ret_pct = (pnl / cost_total * 100.0) if cost_total > 0 else 0.0
-            day_pct = float(q.get("change_pct") or 0.0)
+        day_pct = float(q.get("change_pct") or 0.0) if cur_price is not None else 0.0
+
+        if include_fees:
+            metrics = _calc_taishin_net_metrics(
+                code=code,
+                shares=shares,
+                avg_cost=avg_cost,
+                cur_price=cur_price,
+                fee_discount=fee_discount,
+            )
+            cost_total = metrics["total_cost"]
+            market_value = metrics["net_market_value"]
+            pnl = metrics["net_pnl"]
+            ret_pct = metrics["net_ret_pct"]
+            total_fees = metrics["total_fees"]
         else:
-            market_value = cost_total
-            pnl = 0.0
-            ret_pct = 0.0
-            day_pct = 0.0
+            cost_total = raw_cost_total
+            if cur_price is not None:
+                market_value = shares * cur_price
+                pnl = market_value - cost_total
+                ret_pct = (pnl / cost_total * 100.0) if cost_total > 0 else 0.0
+            else:
+                market_value = cost_total
+                pnl = 0.0
+                ret_pct = 0.0
+            total_fees = 0.0
 
         uid = h["user_id"]
         records.append(
@@ -664,6 +818,7 @@ def _enrich_holdings(
                 "買入均價": avg_cost,
                 "目前市價": cur_price,
                 "日漲跌%": day_pct,
+                "預估稅費": total_fees,
                 "投入成本": cost_total,
                 "目前市值": market_value,
                 "未實現損益": pnl,
@@ -684,45 +839,61 @@ def _render_trend_section(
     chart_height: int,
     fallback_code: str = "0050",
 ) -> None:
-    st.subheader("📉 股票走勢圖")
+    st.subheader("📉 股票走勢查詢")
 
-    col_ctrl1, col_ctrl2, col_ctrl3 = st.columns([1.8, 1.1, 1])
-
+    grouped = pd.DataFrame()
+    holding_map: dict[str, dict[str, Any]] = {}
     if selected_df is not None and not selected_df.empty:
         grouped = (
             selected_df.groupby(["代號", "名稱", "股票標籤", "ticker"], as_index=False)
             .agg(總股數=("股數", "sum"), 總成本=("投入成本", "sum"))
         )
         grouped["加權均價"] = grouped["總成本"] / grouped["總股數"].replace(0, 1)
-        stock_options = grouped["股票標籤"].tolist()
-        with col_ctrl1:
-            focus_label = st.selectbox(
-                "選擇觀看走勢的股票",
-                stock_options,
-                index=0,
-                key="trend_focus_stock",
-            )
-        focus_row = grouped[grouped["股票標籤"] == focus_label].iloc[0]
-        focus_code = str(focus_row["代號"])
-        focus_name = str(focus_row["名稱"])
-        focus_ticker = str(focus_row["ticker"])
-        focus_avg_cost = float(focus_row["加權均價"])
+        for _, row in grouped.iterrows():
+            holding_map[str(row["代號"])] = row.to_dict()
+
+    # 讓使用者可以從持股一鍵帶入，也可以直接輸入任意台股代號（如 2330、00878、6488）
+    col_in, col_pick = st.columns([1.25, 1.35], gap="small")
+    with col_pick:
+        quick_options = ["🔎 自訂輸入代號"] + (grouped["股票標籤"].tolist() if not grouped.empty else [])
+        picked_label = st.selectbox("持股快選", quick_options, index=0, key="trend_quick_pick")
+        if picked_label != "🔎 自訂輸入代號" and not grouped.empty:
+            picked_code = str(grouped[grouped["股票標籤"] == picked_label].iloc[0]["代號"])
+            if st.session_state.get("trend_last_picked") != picked_code:
+                st.session_state.trend_code_input = picked_code
+                st.session_state.trend_last_picked = picked_code
+        else:
+            st.session_state.trend_last_picked = None
+
+    with col_in:
+        default_val = st.session_state.get("trend_code_input") or (
+            str(grouped.iloc[0]["代號"]) if not grouped.empty else fallback_code
+        )
+        raw_input = st.text_input(
+            "輸入任何台股代號（如 2330、00878）",
+            value=default_val,
+            key="trend_code_input",
+        )
+
+    focus_code = normalize_tw_code(raw_input) or fallback_code
+    if focus_code in holding_map:
+        h_info = holding_map[focus_code]
+        focus_name = str(h_info["名稱"])
+        focus_ticker = str(h_info["ticker"])
+        focus_avg_cost = float(h_info["加權均價"])
     else:
-        with col_ctrl1:
-            custom_raw = st.text_input("輸入台股代號查看走勢", value=fallback_code, key="trend_custom_code")
-        focus_code = normalize_tw_code(custom_raw) or fallback_code
         q = fetch_tw_quote(focus_code)
-        focus_name = q.get("name", focus_code)
+        focus_name = q.get("name", focus_code) if q.get("ok") else focus_code
         focus_ticker = q.get("ticker", f"{focus_code}.TW")
         focus_avg_cost = None
-        grouped = pd.DataFrame()
 
-    with col_ctrl2:
+    col_period, col_style = st.columns([1.2, 1.0], gap="small")
+    with col_period:
         period_label = st.selectbox("走勢區間", list(PERIOD_OPTIONS.keys()), index=0, key="trend_period")
         period_code = PERIOD_OPTIONS[period_label]
         is_intraday = period_code == "1d"
 
-    with col_ctrl3:
+    with col_style:
         chart_style_label = st.selectbox("圖表類型", ["折線走勢", "K線圖"], index=0, key="trend_style")
         chart_style = "candlestick" if chart_style_label == "K線圖" else "line"
 
@@ -777,7 +948,7 @@ def _render_trend_section(
             )
 
 
-def _render_holdings_table(view_df: pd.DataFrame, is_all: bool) -> None:
+def _render_holdings_table(view_df: pd.DataFrame, is_all: bool, include_fees: bool) -> None:
     headers: list[tuple[str, bool]] = []
     if is_all:
         headers.append(("成員", True))
@@ -788,9 +959,15 @@ def _render_holdings_table(view_df: pd.DataFrame, is_all: bool) -> None:
             ("均價", False),
             ("現價", False),
             ("日漲跌", False),
-            ("成本", False),
-            ("市值", False),
-            ("收益", False),
+            ("總成本", False),
+            ("淨市值" if include_fees else "市值", False),
+        ]
+    )
+    if include_fees:
+        headers.append(("稅費", False))
+    headers.extend(
+        [
+            ("淨收益" if include_fees else "收益", False),
             ("報酬率", False),
             ("備註", True),
         ]
@@ -803,6 +980,7 @@ def _render_holdings_table(view_df: pd.DataFrame, is_all: bool) -> None:
         day_cls = _profit_css_class(float(r["日漲跌%"]))
         pnl_cls = _profit_css_class(float(r["未實現損益"]))
         member_td = f'<td class="left">{html.escape(str(r["成員"]))}</td>' if is_all else ""
+        fee_td = f"<td>{r['預估稅費']:,.0f}</td>" if include_fees else ""
         note_str = html.escape(str(r.get("備註") or ""))
         rows_html.append(
             "<tr>"
@@ -814,6 +992,7 @@ def _render_holdings_table(view_df: pd.DataFrame, is_all: bool) -> None:
             f'<td class="{day_cls}">{r["日漲跌%"]:+.2f}%</td>'
             f"<td>{r['投入成本']:,.0f}</td>"
             f"<td>{r['目前市值']:,.0f}</td>"
+            f"{fee_td}"
             f'<td class="{pnl_cls}">{r["未實現損益"]:+,.0f}</td>'
             f'<td class="{pnl_cls}">{r["報酬率%"]:+.2f}%</td>'
             f'<td class="left">{note_str}</td>'
@@ -839,9 +1018,9 @@ def _render_member_summary_table(view_df: pd.DataFrame) -> None:
     headers = [
         ("成員", True),
         ("檔數", False),
-        ("投入成本", False),
-        ("目前市值", False),
-        ("未實現損益", False),
+        ("總成本", False),
+        ("淨市值", False),
+        ("淨收益", False),
         ("報酬率", False),
     ]
     rows_html: list[str] = []
@@ -878,21 +1057,8 @@ def _render_dashboard(
     _render_sidebar(current_user)
     nick_by_uid = {u["user_id"]: u["nickname"] for u in all_users}
 
-    # 頂部精簡標題＋手機也方便點的快速刷新/登出
-    top_l, top_r1, top_r2 = st.columns([2.6, 0.9, 0.8])
-    with top_l:
-        title_txt = "📊 所有成員總覽 (ALL)" if is_all else f"📊 {current_user['nickname']} 的收益"
-        st.title(title_txt)
-    with top_r1:
-        if st.button("🔄 刷新", use_container_width=True, key="btn_top_refresh"):
-            _clear_all_caches()
-            st.rerun()
-    with top_r2:
-        if st.button("🚪 登出", use_container_width=True, key="btn_top_logout"):
-            st.session_state.current_user = None
-            st.session_state.selected_codes = None
-            st.session_state.selected_members = None
-            st.rerun()
+    title_txt = "📊 所有成員總覽 (ALL)" if is_all else f"📊 {current_user['nickname']} 的收益"
+    st.title(title_txt)
 
     if not holdings:
         _render_trend_section(
@@ -907,7 +1073,9 @@ def _render_dashboard(
         _render_add_holding_section(current_user, all_users, expanded_default=True)
         return
 
-    df = _enrich_holdings(holdings, nick_by_uid)
+    include_fees = bool(st.session_state.get("include_fees", True))
+    fee_discount = TAISHIN_DISCOUNT_PRESETS.get(st.session_state.get("fee_preset_label", ""), 0.28)
+    df = _enrich_holdings(holdings, nick_by_uid, include_fees=include_fees, fee_discount=fee_discount)
 
     # 1. ALL 帳號：選擇要看的成員
     filtered_df = df.copy()
@@ -923,7 +1091,7 @@ def _render_dashboard(
             return
         filtered_df = filtered_df[filtered_df["成員"].isin(selected_members)]
 
-    # 2. 選擇觀看單一檔或多檔股票
+    # 2. 選擇要計算收益的持股
     available_labels = filtered_df["股票標籤"].drop_duplicates().tolist()
     if (
         st.session_state.selected_codes is None
@@ -932,7 +1100,7 @@ def _render_dashboard(
         st.session_state.selected_codes = list(available_labels)
 
     selected_labels = st.multiselect(
-        "🎯 選擇要計算收益與觀看走勢的股票（可選 1 檔或多檔）",
+        "🎯 選擇要計算收益的持股（可選 1 檔或多檔）",
         options=available_labels,
         default=[lbl for lbl in st.session_state.selected_codes if lbl in available_labels],
     )
@@ -951,19 +1119,20 @@ def _render_dashboard(
         st.button("1️⃣ 只看第一檔", use_container_width=True, on_click=_select_first_cb)
 
     if not selected_labels:
-        st.warning("請至少選擇一檔股票以計算收益並顯示走勢。")
+        st.warning("請至少選擇一檔持股以計算收益。")
         return
 
     view_df = filtered_df[filtered_df["股票標籤"].isin(selected_labels)].copy()
 
-    # 3. 收益總覽 KPI（桌面 4 欄、手機 2×2 欄）
+    # 3. 收益總覽 KPI（含台新手續費與證交稅）
     total_cost = float(view_df["投入成本"].sum())
     total_value = float(view_df["目前市值"].sum())
     total_pnl = float(view_df["未實現損益"].sum())
+    total_fees = float(view_df["預估稅費"].sum())
     total_ret_pct = (total_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
-    _render_kpi_cards(total_cost, total_value, total_pnl, total_ret_pct)
+    _render_kpi_cards(total_cost, total_value, total_pnl, total_ret_pct, total_fees, include_fees)
 
-    # 4. 走勢圖（精簡高度，手機滑下來馬上看到）
+    # 4. 走勢圖（支援任意台股代號查詢 + 持股快選）
     _render_trend_section(
         view_df,
         dark_mode=dark_mode,
@@ -971,16 +1140,15 @@ def _render_dashboard(
         chart_height=chart_height,
     )
 
-    # 若為 ALL 且顯示多位成員，呈現各成員損益小計
     if is_all and view_df["成員"].nunique() > 1:
         with st.expander("👥 各成員目前收益小計", expanded=True):
             _render_member_summary_table(view_df)
 
     # 5. 持股收益明細表
     st.subheader("📋 持股收益明細")
-    _render_holdings_table(view_df, is_all=is_all)
+    _render_holdings_table(view_df, is_all=is_all, include_fees=include_fees)
 
-    # 6. 新增與修改 / 刪除持股（都在主畫面可展開，手機免開側欄就能操作）
+    # 6. 新增與修改 / 刪除持股
     _render_add_holding_section(current_user, all_users, expanded_default=False)
 
     with st.expander("🛠️ 修改或刪除持股紀錄", expanded=False):
@@ -1058,10 +1226,11 @@ def _render_dashboard(
 
 def main() -> None:
     _init_session_state()
-    dark_mode, font_px, chart_height = _render_appearance_bar()
+    is_logged_in = st.session_state.current_user is not None
+    dark_mode, font_px, chart_height = _render_unified_top_bar(is_logged_in=is_logged_in)
     _inject_theme_css(dark_mode=dark_mode, font_px=font_px)
 
-    if st.session_state.current_user is None:
+    if not is_logged_in:
         status = st.session_state.gas_status or _refresh_gas_status()
         _render_login_page(status)
     else:

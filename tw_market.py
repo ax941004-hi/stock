@@ -373,10 +373,10 @@ def _apply_chart_theme(
     fg_color = "#f1f5f9" if dark_mode else "#0f172a"
     grid_color = "rgba(148, 163, 184, 0.20)" if dark_mode else "rgba(148, 163, 184, 0.25)"
     axis_font = max(10, min(14, int(font_px * 0.72)))
-    title_font = max(13, min(18, int(font_px * 0.92)))
+    title_font = max(12, min(17, int(font_px * 0.88)))
 
     return (
-        chart.configure(background=bg_color)
+        chart.configure(background=bg_color, autosize=alt.AutoSizeParams(type="fit-x", contains="padding"))
         .configure_view(stroke=None, fill=bg_color)
         .configure_axis(
             labelColor=fg_color,
@@ -408,7 +408,7 @@ def build_single_stock_chart(
     chart_height: int = 210,
     is_intraday: bool = False,
 ) -> alt.VConcatChart:
-    """繪製單檔台股互動走勢圖（支援當日即時分鐘線與歷史日線）。"""
+    """繪製單檔台股互動走勢圖（支援當日即時分鐘線與歷史日線，完全自適應容器寬度）。"""
     df = hist_df.copy()
     df["MA5"] = df["Close"].rolling(5).mean().round(2)
     df["MA20"] = df["Close"].rolling(20).mean().round(2)
@@ -430,7 +430,6 @@ def build_single_stock_chart(
     y_min_val = min(y_min_raw, prev_close) if is_intraday else y_min_raw
     y_max_val = max(y_max_raw, prev_close) if is_intraday else y_max_raw
 
-    # 當日即時線若買入均價離今日價位太遠，不強迫撐開 Y 軸以免走勢壓成直線
     show_cost_line = False
     if avg_cost is not None and avg_cost > 0:
         if not is_intraday or (y_min_raw * 0.85 <= avg_cost <= y_max_raw * 1.15):
@@ -447,7 +446,7 @@ def build_single_stock_chart(
     tip_label = "時間" if is_intraday else "日期"
 
     base = alt.Chart(df).encode(
-        x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0))
+        x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5))
     )
 
     tooltips = [
@@ -490,15 +489,18 @@ def build_single_stock_chart(
         )
         layers.extend([area, line])
 
+    max_date = df["Date"].max()
+    min_date = df["Date"].min()
+
     if is_intraday:
-        prev_df = pd.DataFrame({"prev": [prev_close], "label": [f"昨收 {prev_close:,.2f}"]})
+        prev_df = pd.DataFrame({"prev": [prev_close], "dt": [max_date], "label": [f"昨收 {prev_close:,.2f}"]})
         prev_rule = alt.Chart(prev_df).mark_rule(
             color="#94a3b8", strokeDash=[4, 4], strokeWidth=1.5
         ).encode(y="prev:Q")
         prev_text = alt.Chart(prev_df).mark_text(
-            align="right", dx=-6, dy=-8, color="#94a3b8", fontWeight="bold"
+            align="right", dx=-4, dy=-7, color="#94a3b8", fontWeight="bold"
         ).encode(
-            x=alt.value(9999),
+            x="dt:T",
             y="prev:Q",
             text="label:N",
         )
@@ -513,14 +515,14 @@ def build_single_stock_chart(
         layers.extend([ma5_line, ma20_line])
 
     if show_cost_line and avg_cost is not None:
-        cost_df = pd.DataFrame({"cost": [avg_cost], "label": [f"買入均價 {avg_cost:,.2f}"]})
+        cost_df = pd.DataFrame({"cost": [avg_cost], "dt": [min_date], "label": [f"均價 {avg_cost:,.2f}"]})
         cost_rule = alt.Chart(cost_df).mark_rule(
             color="#a855f7", strokeDash=[6, 4], strokeWidth=1.8
         ).encode(y="cost:Q")
         cost_text = alt.Chart(cost_df).mark_text(
-            align="left", dx=6, dy=-8, color="#a855f7", fontWeight="bold"
+            align="left", dx=4, dy=-7, color="#a855f7", fontWeight="bold"
         ).encode(
-            x=alt.value(0),
+            x="dt:T",
             y="cost:Q",
             text="label:N",
         )
@@ -528,18 +530,18 @@ def build_single_stock_chart(
 
     display_title = f"{code} {name}".strip() if name and name != code else code
     if is_intraday:
-        cost_hint = f"｜買入均價 {avg_cost:,.2f}" if (avg_cost and avg_cost > 0) else ""
-        title_str = f"{display_title} 當日即時走勢（灰虛線 昨收 {prev_close:,.2f}{cost_hint}）"
+        cost_hint = f"｜均價 {avg_cost:,.2f}" if (avg_cost and avg_cost > 0) else ""
+        title_str = f"{display_title} 當日走勢（昨收 {prev_close:,.2f}{cost_hint}）"
     else:
-        title_str = f"{display_title} 走勢（橘虛線 MA5｜藍線 MA20｜紫虛線 買入均價）"
+        title_str = f"{display_title} 走勢（橘MA5｜藍MA20｜紫均價）"
 
-    price_chart = alt.layer(*layers).properties(title=title_str, height=chart_height)
+    price_chart = alt.layer(*layers).properties(title=title_str, width="container", height=chart_height)
 
     vol_chart = (
         alt.Chart(df)
         .mark_bar(opacity=0.7)
         .encode(
-            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0)),
+            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5)),
             y=alt.Y("Lots:Q", title="張數"),
             color=alt.Color(
                 "TrendColor:N",
@@ -551,7 +553,7 @@ def build_single_stock_chart(
                 alt.Tooltip("Lots:Q", title="成交量(張)", format=",.0f"),
             ],
         )
-        .properties(height=55)
+        .properties(width="container", height=52)
     )
 
     combined = alt.vconcat(price_chart, vol_chart, spacing=4).resolve_scale(x="shared")
@@ -606,7 +608,7 @@ def build_multi_stock_compare_chart(
         alt.Chart(merged)
         .mark_line(strokeWidth=2.1)
         .encode(
-            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0)),
+            x=alt.X("Date:T", title=None, axis=alt.Axis(format=x_fmt, labelAngle=0, tickCount=5)),
             y=alt.Y("ReturnPct:Q", title="漲跌幅 (%)"),
             color=alt.Color("Stock:N", title="股票", legend=alt.Legend(orient="top")),
             tooltip=[
@@ -619,7 +621,7 @@ def build_multi_stock_compare_chart(
 
     chart = (
         alt.layer(zero_line, lines)
-        .properties(title=title_str, height=chart_height)
+        .properties(title=title_str, width="container", height=chart_height)
         .interactive()
     )
     return _apply_chart_theme(chart, dark_mode=dark_mode, font_px=font_px)
